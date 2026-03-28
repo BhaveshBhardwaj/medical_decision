@@ -37,6 +37,8 @@ wheels/
 
 # Models
 *.pkl
+!decoder_pathology.pkl
+!encoder_symptoms.pkl
 *.joblib
 *.h5
 *.pth
