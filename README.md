@@ -1,45 +1,53 @@
 # Medical Decision
 
-A machine learning project for medical decision support using diagnostic evidence and conditions.
+A command-line triage prototype. It turns plain-English symptoms into a ranked differential
+diagnosis across 49 conditions, then into an urgency level: Red, Yellow or Green.
 
-## Project Structure
+> **Not a medical device.** The triage levels in `triage.py` are engineering defaults and have
+> not been reviewed by a clinician. Do not use this to make health decisions.
 
-- `app.py` - Main application file
-- `train.py` - Model training script
-- `preprocessing.py` - Data preprocessing utilities
-- `check_dataset.py` - Dataset validation and inspection
-- `ddx_model_robust.json` - Trained model file
-- `data/` - Data directory containing training, validation, and test datasets
-  - `train.csv` - Training data
-  - `validate.csv` - Validation data
-  - `test.csv` - Test data
-  - `release_conditions.json` - Medical conditions reference
-  - `release_evidences.json` - Medical evidences reference
+## How it works
 
-## Getting Started
+1. `symptoms.py` maps each phrase to the DDXPlus evidence codes the model was trained on.
+   Anything it cannot map is reported, never silently ignored.
+2. `features.py` builds the feature vector (evidences, sex, age), shared by training and inference.
+3. An XGBoost classifier scores all 49 conditions.
+4. `triage.py` picks the level. An emergency is flagged from 1% probability, and an unmapped
+   condition defaults to Yellow.
 
-1. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
+## Setup
 
-2. Run the application:
-   ```bash
-   python app.py
-   ```
+```bash
+pip install -r requirements.txt
+```
 
-3. Train the model:
-   ```bash
-   python train.py
-   ```
+The trained model and dataset are too large for Git. Download the English release of
+[DDXPlus](https://figshare.com/articles/dataset/DDXPlus_Dataset_English_/22687585), extract the
+CSV files and place them here:
 
-## Data
+```
+data/train.csv  data/validate.csv  data/test.csv
+data/release_conditions.json  data/release_evidences.json
+```
 
-The project uses medical diagnostic data including:
-- Conditions: Medical conditions from `release_conditions.json`
-- Evidences: Medical evidences from `release_evidences.json`
-- Datasets: Training, validation, and test splits
+Then train. This writes `ddx_model_robust.json` and refreshes both encoders:
 
-## License
+```bash
+python train.py                 # add --device cuda if you have a GPU
+```
 
-This project is provided as-is.
+## Usage
+
+```bash
+python app.py "chest pain at rest" palpitations sweating --age 65 --sex M
+python check_dataset.py data/train.csv
+```
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+ruff check . && pytest
+```
+
+The tests train a small model on synthetic data, so they do not need the dataset.
