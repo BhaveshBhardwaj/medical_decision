@@ -1,133 +1,93 @@
-import pandas as pd
-import numpy as np
+"""Train the XGBoost differential-diagnosis model on DDXPlus."""
+
+import argparse
 import ast
-import xgboost as xgb
-import joblib
 import json
-import os
-from sklearn.preprocessing import MultiLabelBinarizer, LabelEncoder
-from sklearn.metrics import accuracy_score, log_loss
+from pathlib import Path
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
-DATA_DIR = "data"
-TRAIN_PATH = os.path.join(DATA_DIR, "train.csv")
-VAL_PATH = os.path.join(DATA_DIR, "validate.csv")
-TEST_PATH = os.path.join(DATA_DIR, "test.csv")
-CONDITIONS_PATH = os.path.join(DATA_DIR, "release_conditions.json")
-MODEL_FILE = "ddx_model_robust.json"
+import joblib
+import numpy as np
+import pandas as pd
+import xgboost as xgb
+from sklearn.metrics import accuracy_score, log_loss, top_k_accuracy_score
+from sklearn.preprocessing import LabelEncoder, MultiLabelBinarizer
 
-def get_all_diseases():
-    """Reads the JSON to find the exact list of 49 possible diseases (Ground Truth)."""
-    with open(CONDITIONS_PATH, 'r') as f:
-        data = json.load(f)
-    return list(data.keys())
+from features import build_matrix
 
-def load_and_vectorize(csv_path, mlb_encoder=None, fit=False, label_encoder=None):
-    print(f"   Reading {csv_path}...")
-    df = pd.read_csv(csv_path, usecols=['AGE', 'SEX', 'PATHOLOGY', 'EVIDENCES'])
-    
-    # 1. Parse Symptoms (String -> List)
-    df['EVIDENCES_LIST'] = df['EVIDENCES'].apply(ast.literal_eval)
-    
-    # 2. Vectorize Symptoms (Sparse Matrix)
-    if fit:
-        mlb = MultiLabelBinarizer(sparse_output=True)
-        X_symptoms = mlb.fit_transform(df['EVIDENCES_LIST'])
-        joblib.dump(mlb, 'encoder_symptoms.pkl')
-    else:
-        # FIX: Assign mlb so the return statement doesn't crash
-        mlb = mlb_encoder 
-        # Note: The warning "unknown class(es)" is normal here. 
-        # It just means the validation set has a rare symptom combination not seen in training.
-        # Scikit-learn ignores it safely.
-        X_symptoms = mlb_encoder.transform(df['EVIDENCES_LIST'])
+COLUMNS = ["AGE", "SEX", "PATHOLOGY", "EVIDENCES"]
 
-    # 3. Process Demographics
-    sex_binary = df['SEX'].map({'F': 0, 'M': 1}).values.reshape(-1, 1)
-    age_norm = (df['AGE'] / 100.0).values.reshape(-1, 1)
-    
-    # 4. Combine Features
-    from scipy.sparse import hstack, csr_matrix
-    X = hstack([X_symptoms, csr_matrix(sex_binary), csr_matrix(age_norm)])
-    
-    # 5. Encode Target (Disease)
-    y = label_encoder.transform(df['PATHOLOGY'])
-        
-    return X, y, mlb
 
-def train_pipeline():
-    print("--- 1. INITIALIZATION ---")
-    all_diseases = get_all_diseases()
-    le_pathology = LabelEncoder()
-    le_pathology.fit(all_diseases)
-    joblib.dump(le_pathology, 'decoder_pathology.pkl')
-    print(f"   Registered {len(le_pathology.classes_)} unique diseases from JSON.")
+def load_split(path: Path) -> pd.DataFrame:
+    frame = pd.read_csv(path, usecols=COLUMNS)
+    frame["EVIDENCES"] = frame["EVIDENCES"].apply(ast.literal_eval)
+    return frame
 
-    print("\n--- 2. PREPARING DATA ---")
-    # Load TRAIN
-    X_train, y_train, mlb = load_and_vectorize(TRAIN_PATH, fit=True, label_encoder=le_pathology)
-    print(f"   Train Data: {X_train.shape} (Features: {X_train.shape[1]})")
 
-    # Load VALIDATE (Now safely uses the 'mlb' from training)
-    X_val, y_val, _ = load_and_vectorize(VAL_PATH, mlb_encoder=mlb, label_encoder=le_pathology)
-    print(f"   Val Data:   {X_val.shape}")
+def to_dmatrix(frame, symptom_encoder, pathology_encoder) -> xgb.DMatrix:
+    features = build_matrix(symptom_encoder, frame["EVIDENCES"], frame["AGE"], frame["SEX"])
+    return xgb.DMatrix(features, label=pathology_encoder.transform(frame["PATHOLOGY"]))
 
-    print("\n--- 3. TRAINING XGBOOST (ROBUST MODE) ---")
-    
-    dtrain = xgb.DMatrix(X_train, label=y_train)
-    dval = xgb.DMatrix(X_val, label=y_val)
 
-    params = {
-        'objective': 'multi:softprob',
-        'num_class': len(le_pathology.classes_),
-        'eta': 0.05,             
-        'max_depth': 8,          
-        'subsample': 0.8,        
-        'colsample_bytree': 0.8, 
-        'lambda': 1.0,           
-        'alpha': 0.1,            
-        'device': 'cuda',
-        'tree_method': 'hist',
-        'eval_metric': ['mlogloss', 'merror']
+def train(data_dir: Path, output_dir: Path, rounds: int, device: str) -> dict[str, float]:
+    conditions = json.loads((data_dir / "release_conditions.json").read_text(encoding="utf-8"))
+    pathology_encoder = LabelEncoder().fit(list(conditions))
+    train_frame = load_split(data_dir / "train.csv")
+    symptom_encoder = MultiLabelBinarizer(sparse_output=True).fit(train_frame["EVIDENCES"])
+
+    train_set = to_dmatrix(train_frame, symptom_encoder, pathology_encoder)
+    validation_set = to_dmatrix(
+        load_split(data_dir / "validate.csv"), symptom_encoder, pathology_encoder
+    )
+    class_count = len(pathology_encoder.classes_)
+    model = xgb.train(
+        {
+            "objective": "multi:softprob",
+            "num_class": class_count,
+            "eta": 0.05,
+            "max_depth": 8,
+            "subsample": 0.8,
+            "colsample_bytree": 0.8,
+            "lambda": 1.0,
+            "alpha": 0.1,
+            "device": device,
+            "tree_method": "hist",
+            "eval_metric": ["merror", "mlogloss"],
+            "seed": 42,
+        },
+        train_set,
+        num_boost_round=rounds,
+        evals=[(train_set, "train"), (validation_set, "validate")],
+        early_stopping_rounds=20,
+        verbose_eval=10,
+    )
+
+    test_set = to_dmatrix(load_split(data_dir / "test.csv"), symptom_encoder, pathology_encoder)
+    labels = np.arange(class_count)
+    truth = test_set.get_label().astype(int)
+    scores = model.predict(test_set)
+    metrics = {
+        "accuracy": float(accuracy_score(truth, scores.argmax(axis=1))),
+        "top3_accuracy": float(top_k_accuracy_score(truth, scores, k=3, labels=labels)),
+        "log_loss": float(log_loss(truth, scores, labels=labels)),
     }
 
-    watchlist = [(dtrain, 'train'), (dval, 'validate')]
-    
-    model = xgb.train(
-        params, 
-        dtrain, 
-        num_boost_round=1000, 
-        evals=watchlist, 
-        early_stopping_rounds=20, 
-        verbose_eval=10
-    )
-    
-    print("   Training complete.")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model.save_model(output_dir / "ddx_model_robust.json")
+    joblib.dump(symptom_encoder, output_dir / "encoder_symptoms.pkl")
+    joblib.dump(pathology_encoder, output_dir / "decoder_pathology.pkl")
+    return metrics
 
-    print("\n--- 4. FINAL TEST ---")
-    X_test, y_test, _ = load_and_vectorize(TEST_PATH, mlb_encoder=mlb, label_encoder=le_pathology)
-    dtest = xgb.DMatrix(X_test, label=y_test)
-    
-    # Predict
-    y_prob = model.predict(dtest) 
-    y_pred = np.argmax(y_prob, axis=1)
 
-    acc = accuracy_score(y_test, y_pred)
-    loss = log_loss(y_test, y_prob, labels=list(range(len(le_pathology.classes_))))
-    
-    print(f"   TEST ACCURACY: {acc * 100:.2f}%")
-    print(f"   TEST LOG LOSS: {loss:.4f}")
-    
-    # Top-3 Accuracy Check
-    top3_idx = np.argsort(y_prob, axis=1)[:, -3:]
-    top3_acc = np.mean([1 if y_test[i] in top3_idx[i] else 0 for i in range(len(y_test))])
-    print(f"   TOP-3 ACCURACY: {top3_acc * 100:.2f}%")
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--output-dir", type=Path, default=Path("."))
+    parser.add_argument("--rounds", type=int, default=1000)
+    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    args = parser.parse_args()
+    for name, value in train(args.data_dir, args.output_dir, args.rounds, args.device).items():
+        print(f"test {name}: {value:.4f}")
 
-    print("\n--- 5. SAVING ---")
-    model.save_model(MODEL_FILE)
-    print(f"   Saved to {MODEL_FILE}")
 
 if __name__ == "__main__":
-    train_pipeline()
+    main()
